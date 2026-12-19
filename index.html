@@ -1,0 +1,877 @@
+<!DOCTYPE html>
+<html manifest="game.appcache">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>The Toddler Matrix v2</title>
+  <meta name="apple-mobile-web-app-title" content="Toddler Matrix">
+  <link rel="apple-touch-icon" href="icon.png">
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #050a05;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      font-family: "Courier New", Courier, monospace;
+    }
+    canvas {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+
+<script>
+(function() {
+  var canvas = document.getElementById('gameCanvas');
+  var ctx = canvas.getContext('2d');
+
+  // --- SAFE HIGH SCORE STORAGE (iOS 9 Safari Safe) ---
+  var bestKO = 0;
+  try {
+    var saved = window.localStorage.getItem('toddlerMatrixBestKO');
+    if (saved) bestKO = parseInt(saved, 10) || 0;
+  } catch (e) {}
+
+  function saveBestKO(score) {
+    if (score > bestKO) {
+      bestKO = score;
+      try {
+        window.localStorage.setItem('toddlerMatrixBestKO', String(bestKO));
+      } catch (e) {}
+    }
+  }
+
+  // --- RETRO SYNTH AUDIO ENGINE (iOS 9 WebKit Compatible) ---
+  var audioCtx = null;
+  var soundEnabled = true;
+
+  function unlockAudio() {
+    if (!audioCtx) {
+      var AudioClass = window.AudioContext || window.webkitAudioContext;
+      if (AudioClass) {
+        audioCtx = new AudioClass();
+      }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      try { audioCtx.resume(); } catch (e) {}
+    }
+  }
+
+  function playTone(type, startFreq, endFreq, duration, vol) {
+    if (!soundEnabled || !audioCtx) return;
+    try {
+      var now = audioCtx.currentTime;
+      var osc = audioCtx.createOscillator();
+      var gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(startFreq, now);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
+
+      gain.gain.setValueAtTime(vol, now);
+      gain.gain.linearRampToValueAtTime(0.001, now + duration);
+
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + duration);
+    } catch (e) {}
+  }
+
+  var SFX = {
+    hit: function() {
+      playTone('square', 190, 45, 0.11, 0.22);
+      playTone('triangle', 320, 90, 0.08, 0.15);
+    },
+    heavyHit: function() {
+      playTone('sawtooth', 140, 30, 0.18, 0.28);
+      playTone('square', 260, 55, 0.15, 0.2);
+    },
+    whiff: function() {
+      playTone('sine', 260, 120, 0.07, 0.08);
+    },
+    hurt: function() {
+      playTone('sawtooth', 110, 40, 0.25, 0.3);
+    },
+    bulletTime: function(active) {
+      if (active) {
+        playTone('sine', 420, 90, 0.35, 0.2);
+      } else {
+        playTone('sine', 120, 380, 0.2, 0.15);
+      }
+    },
+    levelClear: function() {
+      playTone('square', 330, 330, 0.1, 0.15);
+      setTimeout(function() { playTone('square', 440, 440, 0.1, 0.15); }, 100);
+      setTimeout(function() { playTone('square', 660, 660, 0.22, 0.18); }, 200);
+    }
+  };
+
+  // --- CONFIGURATION & STATE ---
+  var W = window.innerWidth;
+  var H = window.innerHeight;
+  var groundY = H * 0.78;
+
+  var gameState = 'START'; // START, PLAYING, LEVEL_CLEAR, GAME_OVER
+  var level = 1;
+  var isBossLevel = false;
+  var bossSpawned = false;
+  var totalKO = 0;
+  var levelKO = 0;
+  var levelTarget = 15;
+  var combo = 0;
+  var spawnTimer = 0;
+  var levelBannerTimer = 0;
+  var shakeTimer = 0;
+  var shakeIntensity = 0;
+
+  var levelNames = [
+    "LVL 1: THE PLAYGROUND",
+    "LVL 2: SKIPPED NAPTIME",
+    "LVL 3: BOSS - AGENT TODDLER",
+    "LVL 4: THE SUGAR RUSH",
+    "LVL 5: JUICE-BOX BRIGADE",
+    "LVL 6: BOSS - MEGA TODDLER",
+    "LVL 7: THE BURLY BRAWL"
+  ];
+
+  var player = {
+    x: W / 2,
+    y: groundY,
+    facing: 1,
+    hp: 5,
+    maxHp: 5,
+    pose: 'idle', // idle, punch, kick, uppercut, sweep, spinKick, whiff
+    poseTimer: 0,
+    invulnTimer: 0,
+    lungeX: 0,
+    focus: 0,
+    bulletTime: false,
+    attackRange: 120
+  };
+
+  var toddlers = [];
+  var particles = [];
+  var floatingTexts = [];
+  var rainDrops = [];
+
+  // UI Buttons
+  var btBtn = { x: 0, y: 0, w: 185, h: 46 };
+  var sfxBtn = { x: 0, y: 0, w: 86, h: 32 };
+
+  // --- RESIZE ---
+  function resize() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = W;
+    canvas.height = H;
+    groundY = H * 0.78;
+    player.x = W / 2;
+    player.y = groundY;
+    btBtn.x = W / 2 - btBtn.w / 2;
+    btBtn.y = H - 62;
+    sfxBtn.x = W - sfxBtn.w - 16;
+    sfxBtn.y = H - 54;
+    initMatrixRain();
+  }
+
+  function initMatrixRain() {
+    rainDrops = [];
+    var cols = Math.floor(W / 30);
+    for (var i = 0; i < cols; i++) {
+      rainDrops.push({
+        x: i * 30,
+        y: Math.random() * H,
+        speed: 2 + Math.random() * 3.5,
+        char: String.fromCharCode(0x30A0 + Math.floor(Math.random() * 96))
+      });
+    }
+  }
+
+  window.addEventListener('resize', resize, false);
+  resize();
+
+  // --- GAME FLOW ---
+  function startGame() {
+    level = 1;
+    totalKO = 0;
+    combo = 0;
+    player.hp = player.maxHp;
+    player.focus = 35;
+    player.bulletTime = false;
+    startLevel(1);
+  }
+
+  function startLevel(lvl) {
+    level = lvl;
+    levelKO = 0;
+    isBossLevel = (lvl % 3 === 0);
+    bossSpawned = false;
+    levelTarget = isBossLevel ? 1 : (10 + (lvl * 6));
+    toddlers = [];
+    particles = [];
+    floatingTexts = [];
+    spawnTimer = 35;
+    gameState = 'PLAYING';
+    levelBannerTimer = 130;
+    // Heal 1 HP between levels as a reward
+    if (lvl > 1 && player.hp < player.maxHp) {
+      player.hp++;
+    }
+  }
+
+  function addShake(duration, intensity) {
+    shakeTimer = duration;
+    shakeIntensity = intensity;
+  }
+
+  function addFloatingText(x, y, text, color) {
+    floatingTexts.push({
+      x: x,
+      y: y,
+      text: text,
+      color: color,
+      life: 36
+    });
+  }
+
+  // --- SPAWNING ---
+  function spawnToddler(forceType) {
+    var fromLeft = Math.random() < 0.5;
+    var type = forceType || 'normal';
+
+    if (!forceType) {
+      var r = Math.random();
+      if (level >= 3 && r < 0.22) {
+        type = 'tank';
+      } else if (level >= 2 && r < 0.44) {
+        type = 'crawler';
+      } else if (level >= 2 && r < 0.65) {
+        type = 'jumper';
+      }
+    }
+
+    var baseSpeed = 1.65 + (level * 0.28) + (Math.random() * 0.7);
+    var hp = 1;
+
+    if (type === 'crawler') baseSpeed *= 1.15;
+    if (type === 'tank') { baseSpeed *= 0.8; hp = 2; }
+    if (type === 'boss') { baseSpeed = 2.1 + (level * 0.15); hp = 6 + (level * 2); }
+
+    toddlers.push({
+      x: fromLeft ? -35 : W + 35,
+      y: groundY,
+      vx: fromLeft ? baseSpeed : -baseSpeed,
+      baseSpeed: baseSpeed,
+      vy: 0,
+      facing: fromLeft ? 1 : -1,
+      type: type, // normal, jumper, crawler, tank, boss
+      hp: hp,
+      maxHp: hp,
+      state: 'running', // running, knockback, flying
+      knockTimer: 0,
+      angle: 0,
+      spin: 0,
+      animPhase: Math.random() * 10,
+      jumpTimer: 35 + Math.random() * 55
+    });
+  }
+
+  // --- COMBAT ---
+  function triggerAttack(dir) {
+    if (player.pose === 'whiff') return;
+
+    player.facing = dir;
+    player.lungeX = dir * 20;
+
+    var hitIndex = -1;
+    var closestDist = 9999;
+
+    for (var i = 0; i < toddlers.length; i++) {
+      var t = toddlers[i];
+      if (t.state !== 'running') continue;
+      var dx = t.x - player.x;
+      var range = t.type === 'boss' ? player.attackRange + 25 : player.attackRange;
+      if ((dir === 1 && dx >= -18 && dx <= range) ||
+          (dir === -1 && dx <= 18 && dx >= -range)) {
+        var dist = Math.abs(dx);
+        if (dist < closestDist) {
+          closestDist = dist;
+          hitIndex = i;
+        }
+      }
+    }
+
+    if (hitIndex !== -1) {
+      var target = toddlers[hitIndex];
+      target.hp--;
+      combo++;
+
+      // Pick martial arts pose
+      if (target.type === 'crawler') {
+        player.pose = 'sweep';
+      } else if (combo >= 5 && combo % 3 === 0) {
+        player.pose = 'spinKick';
+      } else {
+        var moves = ['punch', 'kick', 'uppercut'];
+        player.pose = moves[Math.floor(Math.random() * moves.length)];
+      }
+      player.poseTimer = 13;
+
+      if (!player.bulletTime) {
+        player.focus = Math.min(100, player.focus + (target.type === 'boss' ? 8 : 10));
+      }
+
+      if (target.hp > 0) {
+        // Multi-hit enemy (Tank or Boss) gets knocked back!
+        target.state = 'knockback';
+        target.knockTimer = target.type === 'boss' ? 24 : 18;
+        target.vx = dir * (target.type === 'boss' ? 9.5 : 8);
+        target.vy = -4.5;
+
+        SFX.heavyHit();
+        addShake(7, 5);
+        spawnSparks(target.x, target.y - 30, '#ffaa00', 10);
+        addFloatingText(target.x, target.y - 55, target.type === 'boss' ? "POW!" : "CRACK!", "#ffcc00");
+      } else {
+        // KO! Send them flying!
+        target.state = 'flying';
+        target.vx = dir * (11 + Math.random() * 6);
+        target.vy = -(7.5 + Math.random() * 5);
+        target.spin = dir * (0.22 + Math.random() * 0.2);
+
+        totalKO++;
+        saveBestKO(totalKO);
+        if (!isBossLevel || target.type === 'boss') {
+          levelKO++;
+        }
+
+        if (target.type === 'boss' || player.pose === 'spinKick') {
+          SFX.heavyHit();
+          addShake(10, 7);
+        } else {
+          SFX.hit();
+          addShake(4, 3);
+        }
+
+        spawnSparks(target.x, target.y - 25, '#00ff66', target.type === 'boss' ? 18 : 8);
+        if (combo > 0 && combo % 5 === 0) {
+          addFloatingText(player.x, player.y - 105, combo + " HIT COMBO!", "#00ffaa");
+        }
+
+        if (levelKO >= levelTarget) {
+          gameState = 'LEVEL_CLEAR';
+          player.bulletTime = false;
+          SFX.levelClear();
+        }
+      }
+    } else {
+      // Whiffed
+      player.pose = 'whiff';
+      player.poseTimer = 15;
+      combo = 0;
+      SFX.whiff();
+    }
+  }
+
+  function spawnSparks(x, y, color, count) {
+    for (var i = 0; i < count; i++) {
+      particles.push({
+        x: x,
+        y: y,
+        vx: (Math.random() - 0.5) * 11,
+        vy: (Math.random() - 0.5) * 11,
+        life: 16 + Math.floor(Math.random() * 8),
+        color: color
+      });
+    }
+  }
+
+  // --- INPUT ---
+  function handleInput(clientX, clientY) {
+    unlockAudio();
+
+    // Check SFX mute button anytime
+    if (clientX >= sfxBtn.x && clientX <= sfxBtn.x + sfxBtn.w &&
+        clientY >= sfxBtn.y && clientY <= sfxBtn.y + sfxBtn.h) {
+      soundEnabled = !soundEnabled;
+      return;
+    }
+
+    if (gameState === 'START' || gameState === 'GAME_OVER') {
+      startGame();
+      return;
+    }
+    if (gameState === 'LEVEL_CLEAR') {
+      startLevel(level + 1);
+      return;
+    }
+
+    // Bullet Time button
+    if (clientX >= btBtn.x && clientX <= btBtn.x + btBtn.w &&
+        clientY >= btBtn.y && clientY <= btBtn.y + btBtn.h) {
+      if (player.focus >= 25 || player.bulletTime) {
+        player.bulletTime = !player.bulletTime;
+        SFX.bulletTime(player.bulletTime);
+      }
+      return;
+    }
+
+    if (clientX < W / 2) {
+      triggerAttack(-1);
+    } else {
+      triggerAttack(1);
+    }
+  }
+
+  canvas.addEventListener('touchstart', function(e) {
+    e.preventDefault();
+    for (var i = 0; i < e.changedTouches.length; i++) {
+      handleInput(e.changedTouches[i].clientX, e.changedTouches[i].clientY);
+    }
+  }, false);
+
+  canvas.addEventListener('touchmove', function(e) {
+    e.preventDefault();
+  }, false);
+
+  canvas.addEventListener('mousedown', function(e) {
+    handleInput(e.clientX, e.clientY);
+  }, false);
+
+  // --- UPDATE LOOP ---
+  function update() {
+    var rainMult = player.bulletTime ? 0.25 : 1;
+    for (var r = 0; r < rainDrops.length; r++) {
+      rainDrops[r].y += rainDrops[r].speed * rainMult;
+      if (rainDrops[r].y > H) rainDrops[r].y = -20;
+    }
+
+    if (shakeTimer > 0) shakeTimer--;
+
+    if (gameState !== 'PLAYING') return;
+
+    var timeScale = player.bulletTime ? 0.3 : 1.0;
+
+    if (levelBannerTimer > 0) levelBannerTimer--;
+
+    if (player.bulletTime) {
+      player.focus -= 0.45;
+      if (player.focus <= 0) {
+        player.focus = 0;
+        player.bulletTime = false;
+        SFX.bulletTime(false);
+      }
+    }
+
+    if (player.poseTimer > 0) {
+      player.poseTimer--;
+      if (player.poseTimer === 0) player.pose = 'idle';
+    }
+    if (player.invulnTimer > 0) player.invulnTimer--;
+    player.lungeX *= 0.8;
+
+    // Spawning logic
+    if (isBossLevel) {
+      if (!bossSpawned) {
+        spawnToddler('boss');
+        bossSpawned = true;
+      }
+      // Occasional minion during boss fight
+      spawnTimer -= timeScale;
+      if (spawnTimer <= 0) {
+        spawnToddler('normal');
+        spawnTimer = 110 + Math.random() * 60;
+      }
+    } else {
+      spawnTimer -= timeScale;
+      if (spawnTimer <= 0) {
+        spawnToddler(null);
+        var minDelay = Math.max(15, 50 - (level * 5));
+        spawnTimer = minDelay + Math.random() * 24;
+      }
+    }
+
+    // Update toddlers
+    for (var i = toddlers.length - 1; i >= 0; i--) {
+      var t = toddlers[i];
+
+      if (t.state === 'running') {
+        t.x += t.vx * timeScale;
+        t.animPhase += (t.type === 'crawler' ? 0.35 : 0.25) * timeScale;
+
+        // Jumper hop
+        if (t.type === 'jumper') {
+          t.jumpTimer -= timeScale;
+          if (t.jumpTimer <= 0 && t.y >= groundY) {
+            t.vy = -8.5;
+            t.jumpTimer = 45 + Math.random() * 45;
+          }
+        }
+
+        t.y += t.vy * timeScale;
+        if (t.y < groundY) {
+          t.vy += 0.45 * timeScale;
+        } else {
+          t.y = groundY;
+          t.vy = 0;
+        }
+
+        // Player collision
+        var hitDist = t.type === 'boss' ? 32 : 22;
+        if (Math.abs(t.x - player.x) < hitDist && player.invulnTimer === 0) {
+          player.hp--;
+          combo = 0;
+          player.invulnTimer = 45;
+          SFX.hurt();
+          addShake(10, 8);
+          spawnSparks(player.x, player.y - 40, '#ff3333', 12);
+          t.x -= t.facing * 75;
+
+          if (player.hp <= 0) {
+            gameState = 'GAME_OVER';
+            player.bulletTime = false;
+            saveBestKO(totalKO);
+          }
+        }
+      } else if (t.state === 'knockback') {
+        t.x += t.vx;
+        t.vx *= 0.88;
+        t.y += t.vy;
+        t.vy += 0.45;
+        if (t.y > groundY) { t.y = groundY; t.vy = 0; }
+
+        t.knockTimer--;
+        if (t.knockTimer <= 0) {
+          t.state = 'running';
+          // Boss sometimes dashes from the opposite side if knocked off-screen!
+          if (t.type === 'boss' && (t.x < 10 || t.x > W - 10)) {
+            var flip = Math.random() < 0.5;
+            t.x = flip ? -30 : W + 30;
+            t.facing = flip ? 1 : -1;
+          } else {
+            t.facing = t.x < player.x ? 1 : -1;
+          }
+          t.vx = t.facing * (t.baseSpeed * (t.type === 'boss' ? 1.15 : 1.0));
+        }
+      } else if (t.state === 'flying') {
+        t.x += t.vx;
+        t.y += t.vy;
+        t.vy += 0.45;
+        t.angle += t.spin;
+
+        if (t.x < -120 || t.x > W + 120 || t.y > H + 120) {
+          toddlers.splice(i, 1);
+        }
+      }
+    }
+
+    // Update particles
+    for (var p = particles.length - 1; p >= 0; p--) {
+      var pt = particles[p];
+      pt.x += pt.vx;
+      pt.y += pt.vy;
+      pt.life--;
+      if (pt.life <= 0) particles.splice(p, 1);
+    }
+
+    // Update floating texts
+    for (var f = floatingTexts.length - 1; f >= 0; f--) {
+      floatingTexts[f].y -= 1.2;
+      floatingTexts[f].life--;
+      if (floatingTexts[f].life <= 0) floatingTexts.splice(f, 1);
+    }
+  }
+
+  // --- DRAWING ---
+  function drawAdult(x, y) {
+    if (player.invulnTimer > 0 && Math.floor(player.invulnTimer / 4) % 2 === 0) return;
+
+    ctx.save();
+    ctx.translate(x + player.lungeX, y);
+    ctx.scale(player.facing, 1);
+    ctx.strokeStyle = player.bulletTime ? '#66ff99' : '#e0ffe0';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+
+    // Head
+    ctx.beginPath();
+    ctx.arc(0, -78, 12, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Matrix Sunglasses
+    ctx.fillStyle = '#00ff44';
+    ctx.fillRect(2, -82, 10, 4);
+
+    // Torso
+    ctx.beginPath();
+    ctx.moveTo(0, -66);
+    ctx.lineTo(-4, -32);
+    ctx.stroke();
+
+    // Limbs per martial arts pose
+    ctx.beginPath();
+    if (player.pose === 'kick') {
+      ctx.moveTo(-4, -32); ctx.lineTo(-14, 0);
+      ctx.moveTo(-4, -32); ctx.lineTo(42, -44);
+      ctx.moveTo(0, -58); ctx.lineTo(-22, -48);
+      ctx.moveTo(0, -58); ctx.lineTo(15, -66);
+    } else if (player.pose === 'spinKick') {
+      ctx.moveTo(-4, -32); ctx.lineTo(-8, 0);
+      ctx.moveTo(-4, -32); ctx.lineTo(48, -56);
+      ctx.moveTo(0, -58); ctx.lineTo(-26, -62);
+      ctx.moveTo(0, -58); ctx.lineTo(20, -40);
+    } else if (player.pose === 'sweep') {
+      ctx.moveTo(-4, -32); ctx.lineTo(-20, -6);
+      ctx.moveTo(-4, -32); ctx.lineTo(46, -4);
+      ctx.moveTo(0, -58); ctx.lineTo(-22, -32);
+      ctx.moveTo(0, -58); ctx.lineTo(18, -42);
+    } else if (player.pose === 'uppercut') {
+      ctx.moveTo(-4, -32); ctx.lineTo(-16, 0);
+      ctx.moveTo(-4, -32); ctx.lineTo(18, 0);
+      ctx.moveTo(0, -58); ctx.lineTo(26, -94);
+      ctx.moveTo(0, -58); ctx.lineTo(-18, -42);
+    } else if (player.pose === 'punch') {
+      ctx.moveTo(-4, -32); ctx.lineTo(-18, 0);
+      ctx.moveTo(-4, -32); ctx.lineTo(18, 0);
+      ctx.moveTo(0, -58); ctx.lineTo(44, -58);
+      ctx.moveTo(0, -58); ctx.lineTo(-16, -45);
+    } else {
+      ctx.moveTo(-4, -32); ctx.lineTo(-15, 0);
+      ctx.moveTo(-4, -32); ctx.lineTo(12, 0);
+      ctx.moveTo(0, -58); ctx.lineTo(16, -48);
+      ctx.moveTo(0, -58); ctx.lineTo(-12, -46);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawToddler(t) {
+    ctx.save();
+    var isBoss = (t.type === 'boss');
+    var scale = isBoss ? 1.75 : (t.type === 'tank' ? 1.2 : 1.0);
+    var offsetY = (t.type === 'crawler') ? -8 : (-16 * scale);
+
+    ctx.translate(t.x, t.y + offsetY);
+    ctx.rotate(t.angle);
+    ctx.scale(t.facing * scale, scale);
+
+    var color = '#00dd55';
+    if (t.type === 'jumper') color = '#ffaa00';
+    else if (t.type === 'crawler') color = '#00e5ff';
+    else if (t.type === 'tank') color = (t.hp > 1) ? '#ff4444' : '#ff9999';
+    else if (t.type === 'boss') color = '#ffffff';
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = isBoss ? 3.5 : 3;
+    ctx.lineCap = 'round';
+
+    var stride = Math.sin(t.animPhase) * 8;
+
+    if (t.type === 'crawler') {
+      // Crawling pose (horizontal)
+      ctx.beginPath();
+      ctx.arc(14, -4, 8, 0, Math.PI * 2); // head forward
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(6, -2); ctx.lineTo(-12, 0); // horizontal body
+      ctx.moveTo(4, -1); ctx.lineTo(8 + stride * 0.5, 8); // front arm
+      ctx.moveTo(-12, 0); ctx.lineTo(-14 - stride * 0.5, 8); // back leg
+      ctx.stroke();
+    } else {
+      // Upright toddler / boss
+      ctx.beginPath();
+      ctx.arc(0, -18, 9, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Boss sunglasses or Tank juice-box armor
+      if (isBoss) {
+        ctx.fillStyle = '#00ff44';
+        ctx.fillRect(1, -21, 8, 3);
+      } else if (t.type === 'tank' && t.hp > 1) {
+        ctx.strokeStyle = '#ffff00';
+        ctx.strokeRect(-7, -8, 14, 14);
+        ctx.strokeStyle = color;
+      }
+
+      ctx.beginPath();
+      ctx.moveTo(0, -9); ctx.lineTo(0, 6);
+      ctx.moveTo(0, -6); ctx.lineTo(10, -12 + stride * 0.5);
+      ctx.moveTo(0, -6); ctx.lineTo(-8, -2 - stride * 0.5);
+      ctx.moveTo(0, 6); ctx.lineTo(stride, 16);
+      ctx.moveTo(0, 6); ctx.lineTo(-stride, 16);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Boss Health Bar above head
+    if (isBoss && t.state !== 'flying') {
+      var bw = 80;
+      var bh = 8;
+      var bx = t.x - bw / 2;
+      var by = t.y - 88;
+      ctx.fillStyle = '#330000';
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.fillStyle = '#ff3333';
+      ctx.fillRect(bx, by, bw * (Math.max(0, t.hp) / t.maxHp), bh);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx, by, bw, bh);
+    }
+  }
+
+  function draw() {
+    ctx.save();
+    if (shakeTimer > 0) {
+      var sx = (Math.random() - 0.5) * shakeIntensity;
+      var sy = (Math.random() - 0.5) * shakeIntensity;
+      ctx.translate(sx, sy);
+    }
+
+    ctx.fillStyle = player.bulletTime ? '#021a08' : '#050a05';
+    ctx.fillRect(-10, -10, W + 20, H + 20);
+
+    // Matrix Rain
+    ctx.fillStyle = player.bulletTime ? 'rgba(0, 255, 100, 0.25)' : 'rgba(0, 200, 70, 0.13)';
+    ctx.font = '16px Courier New';
+    ctx.textAlign = 'left';
+    for (var r = 0; r < rainDrops.length; r++) {
+      ctx.fillText(rainDrops[r].char, rainDrops[r].x, rainDrops[r].y);
+    }
+
+    // Ground & Range Markers
+    ctx.strokeStyle = '#00aa44';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, groundY);
+    ctx.lineTo(W, groundY);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(0, 255, 100, 0.25)';
+    ctx.beginPath();
+    ctx.moveTo(player.x - player.attackRange, groundY - 8);
+    ctx.lineTo(player.x - player.attackRange, groundY + 8);
+    ctx.moveTo(player.x + player.attackRange, groundY - 8);
+    ctx.lineTo(player.x + player.attackRange, groundY + 8);
+    ctx.stroke();
+
+    // Entities
+    drawAdult(player.x, player.y);
+    for (var i = 0; i < toddlers.length; i++) {
+      drawToddler(toddlers[i]);
+    }
+
+    // Sparks
+    for (var p = 0; p < particles.length; p++) {
+      ctx.fillStyle = particles[p].color;
+      ctx.fillRect(particles[p].x, particles[p].y, 4, 4);
+    }
+
+    // Floating Texts
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 16px Courier New';
+    for (var f = 0; f < floatingTexts.length; f++) {
+      ctx.fillStyle = floatingTexts[f].color;
+      ctx.fillText(floatingTexts[f].text, floatingTexts[f].x, floatingTexts[f].y);
+    }
+
+    ctx.restore();
+
+    // HUD & Overlays (outside screen shake)
+    drawHUD();
+
+    if (gameState === 'START') {
+      drawOverlay("THE TODDLER MATRIX", "Tap LEFT or RIGHT to fight off the 3-year-olds. Best Record: " + bestKO, "TAP ANYWHERE TO BEGIN");
+    } else if (gameState === 'LEVEL_CLEAR') {
+      drawOverlay(isBossLevel ? "BOSS DEFEATED!" : "WAVE CLEARED!", "Total Toddlers Defeated: " + totalKO + " (+1 HP Restored)", "TAP FOR LEVEL " + (level + 1));
+    } else if (gameState === 'GAME_OVER') {
+      drawOverlay("OVERWHELMED!", "You fought off " + totalKO + " three-year-olds! (Best: " + bestKO + ")", "TAP TO TRY AGAIN");
+    }
+  }
+
+  function drawHUD() {
+    ctx.fillStyle = '#00ff66';
+    ctx.font = 'bold 18px Courier New';
+    ctx.textAlign = 'left';
+    ctx.fillText("HP: " + player.hp + "/" + player.maxHp, 18, 32);
+    ctx.fillText("KOs: " + totalKO + "  BEST: " + bestKO, 18, 56);
+
+    if (combo >= 3) {
+      ctx.fillStyle = '#00ffaa';
+      ctx.fillText("COMBO x" + combo, 18, 80);
+    }
+
+    ctx.fillStyle = '#00ff66';
+    ctx.textAlign = 'right';
+    var goalText = isBossLevel ? "BOSS FIGHT!" : (levelKO + "/" + levelTarget);
+    ctx.fillText("LVL " + level + " (" + goalText + ")", W - 18, 32);
+
+    // Level Banner
+    if (levelBannerTimer > 0 && gameState === 'PLAYING') {
+      var title = levelNames[Math.min(level - 1, levelNames.length - 1)];
+      if (level > levelNames.length) {
+        title = isBossLevel ? ("LVL " + level + ": MEGA AGENT TODDLER") : ("LVL " + level + ": ENDLESS DAYCARE");
+      }
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 24px Courier New';
+      ctx.fillStyle = isBossLevel ? '#ff4444' : '#ffffff';
+      ctx.fillText(title, W / 2, H * 0.24);
+    }
+
+    // Bullet Time Button
+    ctx.strokeStyle = player.focus >= 25 ? '#00ff66' : '#335533';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(btBtn.x, btBtn.y, btBtn.w, btBtn.h);
+    ctx.fillStyle = player.bulletTime ? 'rgba(0,255,100,0.45)' : 'rgba(0,255,100,0.2)';
+    ctx.fillRect(btBtn.x, btBtn.y, btBtn.w * (player.focus / 100), btBtn.h);
+    ctx.fillStyle = player.focus >= 25 ? '#ffffff' : '#557755';
+    ctx.font = 'bold 15px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillText(player.bulletTime ? "BULLET TIME ON" : "BULLET TIME", W / 2, btBtn.y + 28);
+
+    // Mute / SFX Button
+    ctx.strokeStyle = '#337744';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(sfxBtn.x, sfxBtn.y, sfxBtn.w, sfxBtn.h);
+    ctx.fillStyle = soundEnabled ? '#00ff66' : '#666666';
+    ctx.font = 'bold 13px Courier New';
+    ctx.fillText(soundEnabled ? "SFX: ON" : "SFX: OFF", sfxBtn.x + sfxBtn.w / 2, sfxBtn.y + 20);
+  }
+
+  function drawOverlay(title, sub, prompt) {
+    ctx.fillStyle = 'rgba(0, 10, 0, 0.8)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#00ff66';
+    ctx.font = 'bold 32px Courier New';
+    ctx.fillText(title, W / 2, H * 0.36);
+
+    ctx.fillStyle = '#ccffcc';
+    ctx.font = '17px Courier New';
+    ctx.fillText(sub, W / 2, H * 0.48);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 20px Courier New';
+    ctx.fillText(prompt, W / 2, H * 0.62);
+  }
+
+  var rAF = window.requestAnimationFrame || window.webkitRequestAnimationFrame || function(cb) { setTimeout(cb, 16); };
+
+  function loop() {
+    update();
+    draw();
+    rAF(loop);
+  }
+
+  loop();
+})();
+</script>
+</body>
+</html>
